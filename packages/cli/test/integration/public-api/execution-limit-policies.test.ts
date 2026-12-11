@@ -1,6 +1,7 @@
 import { ModuleRegistry } from '@n8n/backend-common';
+import { EventService } from '@n8n/backend-services';
 import { ExecutionLimitAssignmentService } from '@n8n/backend-module-execution-limits';
-import { createTeamProject, testDb } from '@n8n/backend-test-utils';
+import { createTeamProject, getPersonalProject, testDb } from '@n8n/backend-test-utils';
 import { LICENSE_FEATURES } from '@n8n/constants';
 import type { User } from '@n8n/db';
 import { Container } from '@n8n/di';
@@ -46,6 +47,12 @@ let unscopedOwner: User;
 let readOnlyOwner: User;
 
 const agent = (user: User = owner) => testServer.publicApiAgentFor(user);
+
+const assignProjects = async (policyId: string, projectIds: string[]) =>
+	await agent().post(`${POLICIES}/${policyId}/projects`).send({ projectIds });
+
+const unassignProjects = async (policyId: string, projectIds: string) =>
+	await agent().delete(`${POLICIES}/${policyId}/projects`).query({ projectIds });
 
 const createPolicy = async (body: Record<string, unknown> = {}): Promise<string> => {
 	const response = await agent()
@@ -95,6 +102,35 @@ describe('Public API /api/v1/execution-limits/policies', () => {
 		expect(list.body).toEqual({ data: [created.body], nextCursor: null });
 	});
 
+	test('reports a created policy with the public api and the id of the owner', async () => {
+		const reported: unknown[] = [];
+		const listener = (event: unknown) => reported.push(event);
+		const eventService = Container.get(EventService);
+		eventService.on('execution-limit-policy-saved', listener);
+
+		try {
+			const created = await agent()
+				.post(POLICIES)
+				.send({ name: 'Reported', periodUnit: 'week', maxExecutions: 500 });
+
+			expect(created.statusCode).toBe(201);
+			expect(reported).toEqual([
+				{
+					userId: owner.id,
+					publicApi: 'other',
+					action: 'created',
+					policyScope: 'shared',
+					policyId: created.body.id,
+					periodUnit: 'week',
+					maxExecutions: 500,
+					projectCount: 0,
+				},
+			]);
+		} finally {
+			eventService.off('execution-limit-policy-saved', listener);
+		}
+	});
+
 	test('accepts a policy with no maximum', async () => {
 		const response = await agent()
 			.post(POLICIES)
@@ -123,14 +159,15 @@ describe('Public API /api/v1/execution-limits/policies', () => {
 	test('rejects a policy above the instance limit with 400', async () => {
 		const instance = await agent()
 			.put('/execution-limits/instance')
-			.send({ periodUnit: 'month', maxExecutions: 100, defaultProjectMaxExecutions: null });
+			.send({ periodUnit: 'month', maxExecutions: 100 });
 		expect(instance.statusCode).toBe(200);
 
 		const created = await agent()
 			.post(POLICIES)
 			.send({ name: 'Too big', periodUnit: 'month', maxExecutions: 101 });
 		expect(created.statusCode).toBe(400);
-		expect(await policyTable().count()).toBe(0);
+		// The only policy is the instance policy that the instance limit write made.
+		expect(await policyTable().count()).toBe(1);
 
 		const id = await createPolicy({ maxExecutions: 100 });
 		expect((await agent().patch(`${POLICIES}/${id}`).send({ maxExecutions: 101 })).statusCode).toBe(
@@ -227,7 +264,7 @@ describe('Public API /api/v1/execution-limits/policies', () => {
 		await Container.get(ExecutionLimitAssignmentService).setProjectSpecificLimits(
 			project.id,
 			{ periodUnit: 'month', maxExecutions: 5 },
-			owner.id,
+			{ userId: owner.id, publicApi: 'other' },
 		);
 		const [projectSpecific] = await policyTable().findBy({});
 
@@ -238,6 +275,9 @@ describe('Public API /api/v1/execution-limits/policies', () => {
 			expect(
 				(await agent().post(`${POLICIES}/${id}/duplicate`).send({ name: 'X' })).statusCode,
 			).toBe(404);
+			expect((await agent().get(`${POLICIES}/${id}/projects`)).statusCode).toBe(404);
+			expect((await assignProjects(id, [project.id])).statusCode).toBe(404);
+			expect((await unassignProjects(id, project.id)).statusCode).toBe(404);
 		}
 		expect(await policyIdsOf(project.id)).toEqual([projectSpecific.id]);
 	});
@@ -270,8 +310,114 @@ describe('Public API /api/v1/execution-limits/policies', () => {
 	});
 });
 
+describe('Public API /api/v1/execution-limits/policies/:policyId/projects', () => {
+	test('assigns, lists and removes projects', async () => {
+		const [alpha, bravo, charlie] = await Promise.all([
+			createTeamProject('Alpha'),
+			createTeamProject('Bravo'),
+			createTeamProject('Charlie'),
+		]);
+		const id = await createPolicy();
+
+		const assigned = await assignProjects(id, [charlie.id, alpha.id, bravo.id, alpha.id]);
+		expect(assigned.statusCode).toBe(204);
+		expect((await agent().get(`${POLICIES}/${id}`)).body.projectCount).toBe(3);
+
+		const first = await agent().get(`${POLICIES}/${id}/projects`).query({ limit: 2 });
+		expect(first.statusCode).toBe(200);
+		expect(first.body.data).toEqual([
+			{ id: alpha.id, name: 'Alpha' },
+			{ id: bravo.id, name: 'Bravo' },
+		]);
+		const second = await agent()
+			.get(`${POLICIES}/${id}/projects`)
+			.query({ cursor: first.body.nextCursor });
+		expect(second.body).toEqual({ data: [{ id: charlie.id, name: 'Charlie' }], nextCursor: null });
+
+		const removed = await unassignProjects(id, `${alpha.id}, ${charlie.id}`);
+		expect(removed.statusCode).toBe(204);
+		expect(await policyIdsOf(alpha.id)).toEqual([]);
+		expect(await policyIdsOf(bravo.id)).toEqual([id]);
+		expect(await policyIdsOf(charlie.id)).toEqual([]);
+	});
+
+	test('replaces the policy and the project-specific limits of a project', async () => {
+		const [withPolicy, withOwnLimits] = await Promise.all([
+			createTeamProject(),
+			createTeamProject(),
+		]);
+		const oldId = await createPolicy();
+		const newId = await createPolicy();
+		await assignProjects(oldId, [withPolicy.id]);
+		await Container.get(ExecutionLimitAssignmentService).setProjectSpecificLimits(
+			withOwnLimits.id,
+			{ periodUnit: 'month', maxExecutions: 5 },
+			{ userId: owner.id, publicApi: 'other' },
+		);
+
+		const response = await assignProjects(newId, [withPolicy.id, withOwnLimits.id]);
+
+		expect(response.statusCode).toBe(204);
+		expect(await policyIdsOf(withPolicy.id)).toEqual([newId]);
+		expect(await policyIdsOf(withOwnLimits.id)).toEqual([newId]);
+		expect(await policyTable().countBy({ maxExecutions: 5 })).toBe(0);
+	});
+
+	test('keeps a different policy when it removes this one', async () => {
+		const project = await createTeamProject();
+		const thisId = await createPolicy();
+		const otherId = await createPolicy();
+		await assignProjects(otherId, [project.id]);
+
+		const response = await unassignProjects(thisId, project.id);
+
+		expect(response.statusCode).toBe(204);
+		expect(await policyIdsOf(project.id)).toEqual([otherId]);
+	});
+
+	test('fails the full request for an unknown project with 404 and a personal project with 400', async () => {
+		const team = await createTeamProject();
+		const personal = await getPersonalProject(owner);
+		const id = await createPolicy();
+
+		const unknownAssign = await assignProjects(id, [team.id, 'unknown-project']);
+		expect(unknownAssign.statusCode).toBe(404);
+		const personalAssign = await assignProjects(id, [team.id, personal.id]);
+		expect(personalAssign.statusCode).toBe(400);
+		expect(await policyIdsOf(team.id)).toEqual([]);
+
+		await assignProjects(id, [team.id]);
+		const unknownRemove = await unassignProjects(id, `${team.id},unknown-project`);
+		expect(unknownRemove.statusCode).toBe(404);
+		const personalRemove = await unassignProjects(id, `${team.id},${personal.id}`);
+		expect(personalRemove.statusCode).toBe(400);
+		expect(await policyIdsOf(team.id)).toEqual([id]);
+	});
+
+	test('rejects more than 100 projects with 400', async () => {
+		const id = await createPolicy();
+		const projectIds = Array.from({ length: 101 }, (_, i) => `project-${i}`);
+
+		const assign = await assignProjects(id, projectIds);
+		expect(assign.statusCode).toBe(400);
+		expect(assign.body.message).toContain('at most 100 projects');
+
+		const remove = await unassignProjects(id, projectIds.join(','));
+		expect(remove.statusCode).toBe(400);
+		expect(remove.body.message).toContain('at most 100 projects');
+	});
+
+	test('rejects a request with no project ids with 400', async () => {
+		const id = await createPolicy();
+
+		expect((await assignProjects(id, [])).statusCode).toBe(400);
+		expect((await agent().delete(`${POLICIES}/${id}/projects`)).statusCode).toBe(400);
+	});
+});
+
 describe('Public API /api/v1/execution-limits/policies access', () => {
 	const policyId = randomUUID();
+	const projectId = randomUUID();
 	const policy = { name: 'Valid', periodUnit: 'month', maxExecutions: 10 };
 	const routes = [
 		{ method: 'get', path: POLICIES, write: false },
@@ -284,6 +430,18 @@ describe('Public API /api/v1/execution-limits/policies access', () => {
 			path: `${POLICIES}/${policyId}/duplicate`,
 			write: true,
 			body: { name: 'Copy' },
+		},
+		{ method: 'get', path: `${POLICIES}/${policyId}/projects`, write: false },
+		{
+			method: 'post',
+			path: `${POLICIES}/${policyId}/projects`,
+			write: true,
+			body: { projectIds: [projectId] },
+		},
+		{
+			method: 'delete',
+			path: `${POLICIES}/${policyId}/projects?projectIds=${projectId}`,
+			write: true,
 		},
 	] as const;
 
@@ -319,5 +477,6 @@ describe('Public API /api/v1/execution-limits/policies access', () => {
 
 		expect((await agent(readOnlyOwner).get(POLICIES)).statusCode).toBe(200);
 		expect((await agent(readOnlyOwner).get(`${POLICIES}/${id}`)).statusCode).toBe(200);
+		expect((await agent(readOnlyOwner).get(`${POLICIES}/${id}/projects`)).statusCode).toBe(200);
 	});
 });

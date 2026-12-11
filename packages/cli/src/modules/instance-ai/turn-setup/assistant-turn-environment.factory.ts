@@ -323,7 +323,7 @@ export class AssistantTurnEnvironmentFactory {
 			setupPanelEnabled,
 			setupPanelVariant,
 			folderExplorationEnabled,
-			credentialDescriptionsEnabled,
+			nodeVersionChangesEnabled,
 			assistantSkillsEnabled,
 			skillSourcesEnabled,
 			workflowsInSkillsEnabled,
@@ -369,6 +369,7 @@ export class AssistantTurnEnvironmentFactory {
 				this.turnOverrides.shouldBypassCredentialTest(threadId, credentialId),
 			getCredentialTestTarget: (credentialType: string) =>
 				this.turnOverrides.getCredentialTestTarget(threadId, credentialType),
+			runNodeRequests: async (work) => await this.turnOverrides.runNodeRequests(threadId, work),
 			configEvalsEnabled,
 			setupPanelVariant,
 			mcpConnectionsAvailable,
@@ -376,8 +377,8 @@ export class AssistantTurnEnvironmentFactory {
 			instanceContextEnabled,
 			conversationHistory,
 			folderExplorationEnabled,
+			nodeVersionChangesEnabled,
 			onboardingThread,
-			credentialDescriptionsEnabled,
 			assistantSkillsEnabled,
 			skillSourcesEnabled,
 			customMcpServersEnabled,
@@ -489,6 +490,7 @@ export class AssistantTurnEnvironmentFactory {
 		const domainTracker = createDomainAccessTracker({
 			grantedKeys: sessionGrants,
 			persistGrant: grantSessionToolApproval,
+			trustedDomains: this.settingsService.getTrustedDomains(),
 		});
 		runtime.onDomainAccessTracker(domainTracker);
 		context.domainAccessTracker = domainTracker;

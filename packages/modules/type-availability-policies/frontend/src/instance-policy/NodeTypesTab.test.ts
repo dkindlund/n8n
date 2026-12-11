@@ -18,6 +18,7 @@ import { FINANCE } from '../__tests__/projects';
 import { policyTableCells, rowCheckbox, type GetByRole } from '../__tests__/table';
 import type { InstancePolicy, NodeTypeSummary } from '../type-availability-policies.api';
 import { useTypeAvailabilityPoliciesStore } from '../type-availability-policies.store';
+import { setProjectPoliciesFlag } from '../__tests__/projectPoliciesFlag';
 
 const mocks = vi.hoisted(() => ({
 	fetchInstancePolicy: vi.fn(),
@@ -54,7 +55,13 @@ const SUMMARIES = new Map([
 const policy = (
 	version: number,
 	rules: InstancePolicy<'node'>['rules'] = [],
-): InstancePolicy<'node'> => ({ scopeId: 'scope-1', rules, defaultAction: 'allow', version });
+): InstancePolicy<'node'> => ({
+	scopeId: 'scope-1',
+	rules,
+	defaultAction: 'allow',
+	version,
+	warnings: [],
+});
 
 const access = (
 	version: number,
@@ -65,14 +72,22 @@ const access = (
 	],
 ): InstanceTypeAccessResponse => ({ scopeId: 'scope-1', version, defaultAction: 'allow', types });
 
+const written = (version: number, savedAccess: InstanceTypeAccessResponse) => ({
+	...policy(version),
+	warnings: [],
+	access: savedAccess,
+});
+
 const renderTab = createComponentRenderer(NodeTypesTab);
 
 const setup = async (
 	arrangeAccessReads?: () => void,
 	scopes: Scope[] = ['nodeTypePolicy:manage'],
+	{ projectPoliciesEnabled = true } = {},
 ) => {
 	const pinia = createTestingPinia({ stubActions: false });
 	useSettingsStore().isModuleActive = vi.fn(() => true);
+	setProjectPoliciesFlag(projectPoliciesEnabled);
 	useRBACStore().setGlobalScopes(scopes);
 	vi.spyOn(useTypeAvailabilityPoliciesStore(), 'reload').mockResolvedValue();
 	arrangeAccessReads?.();
@@ -121,6 +136,19 @@ describe('NodeTypesTab', () => {
 		const { findByText, queryByRole, queryByTestId } = await setup(undefined, [
 			'nodeTypePolicy:manage',
 		]);
+
+		await findByText('Slack Trigger');
+		expect(queryByRole('columnheader', { name: 'Projects' })).not.toBeInTheDocument();
+		expect(queryByTestId(`instance-policy-projects-${SLACK}`)).not.toBeInTheDocument();
+		expect(mocks.fetchTypeProjectPolicies).not.toHaveBeenCalled();
+	});
+
+	it('has no Projects column and reads no project lists when project policies are off', async () => {
+		const { findByText, queryByRole, queryByTestId } = await setup(
+			undefined,
+			['nodeTypePolicy:manage', 'credentialTypePolicy:manage'],
+			{ projectPoliciesEnabled: false },
+		);
 
 		await findByText('Slack Trigger');
 		expect(queryByRole('columnheader', { name: 'Projects' })).not.toBeInTheDocument();
@@ -224,11 +252,9 @@ describe('NodeTypesTab', () => {
 
 		it('restricts a node that is not installed by its name', async () => {
 			mocks.fetchNodeTypeUsage.mockResolvedValue({});
-			mocks.setInstanceTypeAccess.mockResolvedValue({ ...policy(2), warnings: [] });
+			mocks.setInstanceTypeAccess.mockResolvedValue(written(2, communityAccess(2, 'deny')));
 			const { findByText, getByTestId, getByPlaceholderText } = await setup(() =>
-				mocks.fetchInstanceAccess
-					.mockResolvedValueOnce(communityAccess(1, 'allow'))
-					.mockResolvedValue(communityAccess(2, 'deny')),
+				mocks.fetchInstanceAccess.mockResolvedValue(communityAccess(1, 'allow')),
 			);
 			await findByText('MCP Client');
 			await searchFor(getByPlaceholderText, 'browserless');
@@ -237,10 +263,12 @@ describe('NodeTypesTab', () => {
 			await restrict(getByTestId, BROWSERLESS);
 
 			await waitFor(() =>
-				expect(mocks.setInstanceTypeAccess).toHaveBeenCalledWith(expect.anything(), 'node', {
-					changes: [{ type: BROWSERLESS, access: 'deny' }],
-					version: 1,
-				}),
+				expect(mocks.setInstanceTypeAccess).toHaveBeenCalledWith(
+					expect.anything(),
+					'node',
+					{ changes: [{ type: BROWSERLESS, access: 'deny' }], version: 1 },
+					{ includeUninstalledCommunityTypes: true },
+				),
 			);
 			await waitFor(() =>
 				expect(accessCell(getByTestId, BROWSERLESS)).toHaveTextContent('Restricted'),
@@ -271,30 +299,33 @@ describe('NodeTypesTab', () => {
 
 	it('restricts a node type that no workflow uses at once', async () => {
 		mocks.fetchNodeTypeUsage.mockResolvedValue({});
-		mocks.setInstanceTypeAccess.mockResolvedValue({ ...policy(2), warnings: [] });
-		const { findByText, getByTestId } = await setup(() =>
-			mocks.fetchInstanceAccess.mockResolvedValueOnce(access(1)).mockResolvedValue(
+		mocks.setInstanceTypeAccess.mockResolvedValue(
+			written(
+				2,
 				access(2, [
 					{ name: SLACK, access: 'deny', matchedRuleId: 'new-rule' },
 					{ name: SLACK_TRIGGER, access: 'allow', matchedRuleId: null },
 				]),
 			),
 		);
+		const { findByText, getByTestId } = await setup();
 		await findByText('Slack');
 
 		await restrict(getByTestId);
 
 		await waitFor(() =>
-			expect(mocks.setInstanceTypeAccess).toHaveBeenCalledWith(expect.anything(), 'node', {
-				changes: [{ type: SLACK, access: 'deny' }],
-				version: 1,
-			}),
+			expect(mocks.setInstanceTypeAccess).toHaveBeenCalledWith(
+				expect.anything(),
+				'node',
+				{ changes: [{ type: SLACK, access: 'deny' }], version: 1 },
+				{ includeUninstalledCommunityTypes: true },
+			),
 		);
 		// The change applies at once: no dialog asks the admin to confirm it.
 		expect(document.querySelector('[role="dialog"],[role="alertdialog"]')).toBeNull();
-		// The row shows the access that the server reports after the save.
-		await waitFor(() => expect(mocks.fetchInstanceAccess).toHaveBeenCalledTimes(2));
-		expect(accessCell(getByTestId)).toHaveTextContent('Restricted');
+		// The row shows the access that the save returns, with no new read.
+		await waitFor(() => expect(accessCell(getByTestId)).toHaveTextContent('Restricted'));
+		expect(mocks.fetchInstanceAccess).toHaveBeenCalledTimes(1);
 		// The trigger has a name of its own, so the rule on Slack does not change it.
 		expect(accessCell(getByTestId, SLACK_TRIGGER)).toHaveTextContent('Allowed');
 	});
@@ -322,16 +353,30 @@ describe('NodeTypesTab', () => {
 		expect(mocks.setInstanceTypeAccess).toHaveBeenCalledTimes(1);
 	});
 
-	it('shows a node type that a rule leaves open to project opt-in as read-only', async () => {
-		mocks.fetchInstanceAccess.mockResolvedValue(
-			access(1, [{ name: SLACK, access: 'delegate', matchedRuleId: 'rule-1' }]),
+	it('lets the admin change a node type that a rule leaves to projects', async () => {
+		mocks.setInstanceTypeAccess.mockResolvedValue(
+			written(2, access(2, [{ name: SLACK, access: 'allow', matchedRuleId: null }])),
 		);
-		const { findByText, getByTestId } = await setup();
+		const { findByText, getByTestId } = await setup(() =>
+			mocks.fetchInstanceAccess.mockResolvedValue(
+				access(1, [{ name: SLACK, access: 'delegate', matchedRuleId: 'rule-1' }]),
+			),
+		);
 		await findByText('Slack');
+		expect(accessCell(getByTestId)).toHaveTextContent('Projects decide');
 
-		const cell = accessCell(getByTestId);
-		expect(cell).toHaveTextContent('Projects decide');
-		expect(within(cell).queryByRole('button')).not.toBeInTheDocument();
+		await userEvent.click(accessCell(getByTestId));
+		await userEvent.click(await findPopupItem(MENU_ITEM, 'Allowed'));
+
+		await waitFor(() =>
+			expect(mocks.setInstanceTypeAccess).toHaveBeenCalledWith(
+				expect.anything(),
+				'node',
+				{ changes: [{ type: SLACK, access: 'allow' }], version: 1 },
+				{ includeUninstalledCommunityTypes: true },
+			),
+		);
+		await waitFor(() => expect(accessCell(getByTestId)).toHaveTextContent('Allowed'));
 	});
 
 	it('names each Access dropdown after its node type', async () => {
@@ -351,7 +396,16 @@ describe('NodeTypesTab', () => {
 		};
 
 		it('restricts the selection in one save after one review, then clears the selection', async () => {
-			mocks.setInstanceTypeAccess.mockResolvedValue({ ...policy(2), warnings: [] });
+			mocks.setInstanceTypeAccess.mockResolvedValue(
+				written(
+					2,
+					access(2, [
+						{ name: SLACK, access: 'deny', matchedRuleId: 'new-rule' },
+						{ name: SLACK_TRIGGER, access: 'deny', matchedRuleId: 'new-rule' },
+						{ name: NOT_LOADED, access: 'deny', matchedRuleId: 'rule-1' },
+					]),
+				),
+			);
 			const { getByRole, getByTestId, queryByTestId } = await setup();
 			await selectBoth(getByRole);
 
